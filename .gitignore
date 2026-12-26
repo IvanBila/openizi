@@ -1,0 +1,5 @@
+.env
+.env.*
+*.private.env.json
+node_modules/
+.DS_Store

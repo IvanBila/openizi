@@ -1,0 +1,1478 @@
+openapi: 3.1.0
+
+info:
+  title: Millennium bim OpenIzi API (Open Payments Platform)
+  version: "1.0.0"
+  summary: Millennium bim payments — USSD IZI, QRCode SmartIZI, M-Pesa, e-Mola and service payment references.
+  description: |
+    Written from the bank's *Manual de Integração OpenIzi* v1.0 (2022-05-18).
+    Where the live API behaves differently from the manual, this file follows the
+    API and says so. Points marked **observed** were checked on the sandbox on 2026-12-26.
+
+    ## Flow
+
+    Every operation takes two calls: `getSession`, then the operation itself.
+
+    | `sessionType` | Use the session with |
+    |---|---|
+    | `P` | `doPayment`, `doPaymentSandbox` |
+    | `S` | `getPaymentStatus` |
+    | `C` | `cancelTransaction` |
+    | `R` | `registerReference` |
+
+    A session is single-use. `status: OK` on `doPayment` only means the request reached
+    the customer. Confirm the money moved with `getPaymentStatus`.
+
+    ## Environments
+
+    | Environment | Base URL |
+    |---|---|
+    | Sandbox | `https://sbopenizi.millenniumbim.co.mz/OpenPaymentBroker` |
+    | Production | `https://openizi.millenniumbim.co.mz/OpenPaymentBroker` |
+
+    Each environment has its own subscription key. The manual prints most endpoints
+    without `/OpenPaymentBroker`, but those paths return 404 (**observed**). It does not
+    give the production URL: the bank sends it with the live keys. The one here comes from
+    an existing integration; confirm it with the bank.
+
+    ## Errors
+
+    Business errors return **HTTP 200** (**observed**), so check `status` in the body:
+    `OK` is success. Anything else is an error, with an `errorCode` and `errorMessage`.
+    Most errors return `FU`; the sandbox's simulated failure returns `NOK` (**observed**).
+
+    The manual writes codes as `XXYY` (group, then specific), but the API returns them
+    with a dot, `XX.YY`, e.g. `06.02` (**observed**).
+
+    | Group | Meaning |
+    |---|---|
+    | `01` | Field validation |
+    | `02` | Contract validation |
+    | `03` | CIF validation |
+    | `04` | Contract limits |
+    | `05` | Session registration |
+    | `06` | Session validation |
+    | `07` | Payment registration |
+    | `08` | Accumulator update |
+    | `09` | Payment validation |
+    | `10` | Status query registration |
+    | `11` | Reference list query |
+    | `99` | Services |
+
+    Specific codes do not always match the manual. A `todayDate` that is not today is
+    `0110` in the manual but `01.13` in the API (**observed**). Log `errorMessage` too.
+
+    ## Examples
+
+    Contract codes, ids, phone numbers, entities and QR content are placeholders.
+
+    Response examples follow real sandbox replies unless their summary says *from the manual*
+    or *illustrative*. Error codes in those have not been confirmed against the API.
+
+servers:
+  - url: https://sbopenizi.millenniumbim.co.mz/OpenPaymentBroker
+    description: Sandbox
+  - url: https://openizi.millenniumbim.co.mz/OpenPaymentBroker
+    description: Production (moves real money)
+
+security:
+  - subscriptionKey: []
+
+tags:
+  - name: Session
+    description: Single-use session ids.
+  - name: Payments
+    description: USSD IZI, QRCode SmartIZI, M-Pesa and e-Mola.
+  - name: References
+    description: Service payment references (Pagamento de Serviço).
+
+paths:
+  /getSession:
+    post:
+      tags: [Session]
+      operationId: getSession
+      summary: Create a session (WSI001)
+      description: Validates the merchant and returns a single-use session id for one call of the requested type.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GetSessionRequest"
+            examples:
+              payment:
+                summary: Session for a payment
+                value:
+                  contract_code: "00000000"
+                  sessionType: P
+                  todayDate: 2026-12-26
+              status:
+                summary: Session for a status query
+                value:
+                  contract_code: "00000000"
+                  sessionType: S
+                  todayDate: 2026-12-26
+              cancel:
+                summary: Session for a cancellation
+                value:
+                  contract_code: "00000000"
+                  sessionType: C
+                  todayDate: 2026-12-26
+              reference:
+                summary: Session for a service payment reference
+                value:
+                  contract_code: "00000000"
+                  sessionType: R
+                  todayDate: 2026-12-26
+      responses:
+        "200":
+          description: Session created, or a business error (see `status`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetSessionResponse"
+              examples:
+                success:
+                  summary: Session created
+                  value:
+                    sessionId: example0000000000000000000000001
+                    status: OK
+                    errorCode: ""
+                    errorMessage: ""
+                missingDate:
+                  summary: todayDate missing or badly formatted
+                  value:
+                    sessionId: null
+                    status: FU
+                    errorCode: "01.12"
+                    errorMessage: Campo obrigatório todayDate em falta ou não está no formato 'yyyy-MM-dd'
+                wrongDate:
+                  summary: todayDate is not today
+                  value:
+                    sessionId: null
+                    status: FU
+                    errorCode: "01.13"
+                    errorMessage: Campo todayDate não corresponde à data actual
+                invalidSessionType:
+                  summary: Unknown sessionType
+                  value:
+                    sessionId: null
+                    status: FU
+                    errorCode: "01.48"
+                    errorMessage: "Campo sessionType não tem valor esperado: 'P', 'C', 'S' ou 'R'"
+                inactiveContract:
+                  summary: Inactive contract (from the manual)
+                  value:
+                    sessionId: null
+                    status: FU
+                    errorCode: "02.02"
+                    errorMessage: Código de contrato inativo
+                keyNotLinked:
+                  summary: Missing key, or key not linked to the contract
+                  value:
+                    sessionId: null
+                    status: FU
+                    errorCode: "99.02"
+                    errorMessage: Contrato não possui 'Ocp-Apim-Subscription-Key' associado
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /doPayment:
+    post:
+      tags: [Payments]
+      operationId: doPayment
+      summary: Request a payment (WSI005)
+      description: |
+        Sends the payment request to the customer. Needs a `P` session.
+
+        The same phone number cannot be charged twice under one contract within 60 seconds.
+
+        For SmartIZI (`paymentType: S`), build the QR code from `qr_code` in the response.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DoPaymentRequest"
+            examples:
+              mpesa:
+                summary: M-Pesa
+                value:
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000001
+                  operationNumber: "239222313"
+                  paymentType: M
+                  amount: 20
+                  phoneNumber: "840000000"
+                  description: registo novo pagamento
+                  callbackUrl: https://www.exemplo.com/bim
+                  todayDate: 2026-12-26
+              emola:
+                summary: e-Mola
+                value:
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000001
+                  operationNumber: "239222314"
+                  paymentType: E
+                  amount: 150
+                  phoneNumber: "860000000"
+                  description: registo novo pagamento
+                  callbackUrl: https://www.exemplo.com/bim
+                  todayDate: 2026-12-26
+              izi:
+                summary: USSD IZI
+                value:
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000001
+                  operationNumber: "239222311"
+                  paymentType: I
+                  amount: 123.01
+                  phoneNumber: "820000000"
+                  description: registo novo pagamento
+                  callbackUrl: https://www.exemplo.com/bim
+                  todayDate: 2026-12-26
+              smartIzi:
+                summary: QRCode SmartIZI (blank phone number)
+                value:
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000001
+                  operationNumber: "239222312"
+                  paymentType: S
+                  amount: 123.01
+                  phoneNumber: ""
+                  description: registo novo pagamento
+                  callbackUrl: https://www.exemplo.com/bim
+                  todayDate: 2026-12-26
+              withoutCallback:
+                summary: M-Pesa without notifications
+                value:
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000001
+                  operationNumber: "239222313"
+                  paymentType: M
+                  amount: 20
+                  phoneNumber: "840000000"
+                  description: registo novo pagamento
+                  todayDate: 2026-12-26
+      responses:
+        "200":
+          $ref: "#/components/responses/DoPayment"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+      callbacks:
+        doNotification:
+          $ref: "#/components/callbacks/DoNotification"
+
+  /doPaymentSandbox:
+    servers:
+      - url: https://sbopenizi.millenniumbim.co.mz/OpenPaymentBroker
+        description: Sandbox only
+    post:
+      tags: [Payments]
+      operationId: doPaymentSandbox
+      summary: Simulate a payment with a notification (WSS005, sandbox only)
+      description: |
+        Same as `doPayment`, but `callbackUrl` is required and the amount decides the result.
+        Needs a `P` session.
+
+        | `amount` | Result |
+        |---|---|
+        | `250` or `500` | The call returns an error |
+        | `300` or `400` | `OK`, then `rejectNotification` is sent to `callbackUrl` |
+        | Any other | `OK`, then `doNotification` is sent to `callbackUrl` |
+
+        The 60-second limit per phone number applies here too.
+
+        The table is from the manual. On 2026-12-26, `300` timed out for USSD IZI and
+        returned error `01.33` for SmartIZI, so the rejected case could not be confirmed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DoPaymentSandboxRequest"
+            examples:
+              mpesa:
+                summary: M-Pesa, ends as paid
+                value:
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000001
+                  operationNumber: "239222313"
+                  paymentType: M
+                  amount: 20
+                  phoneNumber: "840000000"
+                  description: registo novo pagamento
+                  callbackUrl: https://www.exemplo.com/bim
+                  todayDate: 2026-12-26
+              emola:
+                summary: e-Mola, ends as paid
+                value:
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000001
+                  operationNumber: "239222314"
+                  paymentType: E
+                  amount: 150
+                  phoneNumber: "860000000"
+                  description: registo novo pagamento
+                  callbackUrl: https://www.exemplo.com/bim
+                  todayDate: 2026-12-26
+              izi:
+                summary: USSD IZI, ends as paid
+                value:
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000001
+                  operationNumber: "239222311"
+                  paymentType: I
+                  amount: 123.01
+                  phoneNumber: "820000000"
+                  description: registo novo pagamento
+                  callbackUrl: https://www.exemplo.com/bim
+                  todayDate: 2026-12-26
+              smartIzi:
+                summary: QRCode SmartIZI, ends as paid
+                value:
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000001
+                  operationNumber: "239222312"
+                  paymentType: S
+                  amount: 123.01
+                  phoneNumber: ""
+                  description: registo novo pagamento
+                  callbackUrl: https://www.exemplo.com/bim
+                  todayDate: 2026-12-26
+              rejected300:
+                summary: Rejected (amount 300)
+                value:
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000001
+                  operationNumber: "239222311"
+                  paymentType: I
+                  amount: 300
+                  phoneNumber: "820000000"
+                  description: registo novo pagamento
+                  callbackUrl: https://www.exemplo.com/bim
+                  todayDate: 2026-12-26
+              rejected400:
+                summary: Rejected (amount 400)
+                value:
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000001
+                  operationNumber: "239222313"
+                  paymentType: M
+                  amount: 400
+                  phoneNumber: "840000000"
+                  description: registo novo pagamento
+                  callbackUrl: https://www.exemplo.com/bim
+                  todayDate: 2026-12-26
+              error250:
+                summary: Call fails (amount 250)
+                value:
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000001
+                  operationNumber: "239222312"
+                  paymentType: S
+                  amount: 250
+                  phoneNumber: ""
+                  description: registo novo pagamento
+                  callbackUrl: https://www.exemplo.com/bim
+                  todayDate: 2026-12-26
+              error500:
+                summary: Call fails (amount 500)
+                value:
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000001
+                  operationNumber: "239222313"
+                  paymentType: M
+                  amount: 500
+                  phoneNumber: "840000000"
+                  description: registo novo pagamento
+                  callbackUrl: https://www.exemplo.com/bim
+                  todayDate: 2026-12-26
+      responses:
+        "200":
+          $ref: "#/components/responses/DoPayment"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+      callbacks:
+        doNotification:
+          $ref: "#/components/callbacks/DoNotification"
+        rejectNotification:
+          $ref: "#/components/callbacks/RejectNotification"
+
+  /getPaymentStatus:
+    post:
+      tags: [Payments, References]
+      operationId: getPaymentStatus
+      summary: Get the status of a payment (WSI010)
+      description: Works for every payment type, including service payment references. Needs an `S` session.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GetPaymentStatusRequest"
+            examples:
+              mpesa:
+                summary: M-Pesa
+                value:
+                  transactionID_NEP: example0000000000000000000000002
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000003
+                  operationNumber: "239222313"
+                  todayDate: 2026-12-26
+              emola:
+                summary: e-Mola
+                value:
+                  transactionID_NEP: example0000000000000000000000004
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000003
+                  operationNumber: "239222314"
+                  todayDate: 2026-12-26
+              izi:
+                summary: USSD IZI
+                value:
+                  transactionID_NEP: example0000000000000000000000005
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000003
+                  operationNumber: "239222311"
+                  todayDate: 2026-12-26
+              smartIzi:
+                summary: QRCode SmartIZI
+                value:
+                  transactionID_NEP: example0000000000000000000000006
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000003
+                  operationNumber: "239222312"
+                  todayDate: 2026-12-26
+              reference:
+                summary: Service payment
+                value:
+                  transactionID_NEP: example0000000000000000000000007
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000003
+                  operationNumber: "239222315"
+                  todayDate: 2026-12-26
+      responses:
+        "200":
+          description: Payment status, or a business error (see `status`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetPaymentStatusResponse"
+              examples:
+                awaitingReference:
+                  summary: Service payment, awaiting payment
+                  value:
+                    paymentStatus: N
+                    amount: "123.01"
+                    paymentType: R
+                    paymentTimestamp: null
+                    rejectionReason: null
+                    rejectionTimestamp: null
+                    cancelationDevolution: null
+                    cancelationTimestamp: null
+                    referenceEntity: null
+                    referenceNumber: null
+                    status: OK
+                    errorCode: ""
+                    errorMessage: ""
+                    cancelationStatus: null
+                awaitingMpesa:
+                  summary: M-Pesa, awaiting payment (illustrative)
+                  value:
+                    paymentStatus: N
+                    amount: "20.00"
+                    paymentType: M
+                    paymentTimestamp: null
+                    rejectionReason: null
+                    rejectionTimestamp: null
+                    cancelationDevolution: null
+                    cancelationTimestamp: null
+                    referenceEntity: null
+                    referenceNumber: null
+                    status: OK
+                    errorCode: ""
+                    errorMessage: ""
+                    cancelationStatus: null
+                paidMpesa:
+                  summary: M-Pesa, paid
+                  value:
+                    paymentStatus: P
+                    amount: "20.00"
+                    paymentType: M
+                    paymentTimestamp: 2026-12-26T16:25:57
+                    rejectionReason: null
+                    rejectionTimestamp: null
+                    cancelationDevolution: null
+                    cancelationTimestamp: null
+                    referenceEntity: null
+                    referenceNumber: null
+                    status: OK
+                    errorCode: ""
+                    errorMessage: ""
+                    cancelationStatus: null
+                paidEmola:
+                  summary: e-Mola, paid (illustrative)
+                  value:
+                    paymentStatus: P
+                    amount: "150.00"
+                    paymentType: E
+                    paymentTimestamp: 2026-12-26T16:28:05
+                    rejectionReason: null
+                    rejectionTimestamp: null
+                    cancelationDevolution: null
+                    cancelationTimestamp: null
+                    referenceEntity: null
+                    referenceNumber: null
+                    status: OK
+                    errorCode: ""
+                    errorMessage: ""
+                    cancelationStatus: null
+                paidIzi:
+                  summary: USSD IZI, paid
+                  value:
+                    paymentStatus: P
+                    amount: "123.01"
+                    paymentType: I
+                    paymentTimestamp: 2026-12-26T16:23:11
+                    rejectionReason: null
+                    rejectionTimestamp: null
+                    cancelationDevolution: null
+                    cancelationTimestamp: null
+                    referenceEntity: null
+                    referenceNumber: null
+                    status: OK
+                    errorCode: ""
+                    errorMessage: ""
+                    cancelationStatus: null
+                paidSmartIzi:
+                  summary: QRCode SmartIZI, paid
+                  value:
+                    paymentStatus: P
+                    amount: "123.01"
+                    paymentType: S
+                    paymentTimestamp: 2026-12-26T16:24:05
+                    rejectionReason: null
+                    rejectionTimestamp: null
+                    cancelationDevolution: null
+                    cancelationTimestamp: null
+                    referenceEntity: null
+                    referenceNumber: null
+                    status: OK
+                    errorCode: ""
+                    errorMessage: ""
+                    cancelationStatus: null
+                expired:
+                  summary: Expired (illustrative)
+                  value:
+                    paymentStatus: R
+                    amount: "300.00"
+                    paymentType: I
+                    paymentTimestamp: null
+                    rejectionReason: "01"
+                    rejectionTimestamp: 2026-12-26T16:30:29
+                    cancelationDevolution: null
+                    cancelationTimestamp: null
+                    referenceEntity: null
+                    referenceNumber: null
+                    status: OK
+                    errorCode: ""
+                    errorMessage: ""
+                    cancelationStatus: null
+                rejected:
+                  summary: Rejected (illustrative)
+                  value:
+                    paymentStatus: R
+                    amount: "300.00"
+                    paymentType: I
+                    paymentTimestamp: null
+                    rejectionReason: "02"
+                    rejectionTimestamp: 2026-12-26T16:30:29
+                    cancelationDevolution: null
+                    cancelationTimestamp: null
+                    referenceEntity: null
+                    referenceNumber: null
+                    status: OK
+                    errorCode: ""
+                    errorMessage: ""
+                    cancelationStatus: null
+                systemError:
+                  summary: Rejected by a system error (illustrative)
+                  value:
+                    paymentStatus: R
+                    amount: "300.00"
+                    paymentType: I
+                    paymentTimestamp: null
+                    rejectionReason: "03"
+                    rejectionTimestamp: 2026-12-26T16:30:29
+                    cancelationDevolution: null
+                    cancelationTimestamp: null
+                    referenceEntity: null
+                    referenceNumber: null
+                    status: OK
+                    errorCode: ""
+                    errorMessage: ""
+                    cancelationStatus: null
+                cancelledRefunded:
+                  summary: Cancelled and refunded
+                  value:
+                    paymentStatus: C
+                    amount: "123.01"
+                    paymentType: I
+                    paymentTimestamp: 2026-12-26T16:23:11
+                    rejectionReason: null
+                    rejectionTimestamp: null
+                    cancelationDevolution: S
+                    cancelationTimestamp: 2026-12-26T16:23:47
+                    referenceEntity: null
+                    referenceNumber: null
+                    status: OK
+                    errorCode: ""
+                    errorMessage: ""
+                    cancelationStatus: "10"
+                cancelledPending:
+                  summary: M-Pesa cancelled, refund pending
+                  value:
+                    paymentStatus: C
+                    amount: "20.00"
+                    paymentType: M
+                    paymentTimestamp: 2026-12-26T16:25:57
+                    rejectionReason: null
+                    rejectionTimestamp: null
+                    cancelationDevolution: P
+                    cancelationTimestamp: 2026-12-26T16:26:01
+                    referenceEntity: null
+                    referenceNumber: null
+                    status: OK
+                    errorCode: ""
+                    errorMessage: ""
+                    cancelationStatus: "50"
+                sessionNotFound:
+                  summary: Unknown session
+                  value:
+                    paymentStatus: null
+                    amount: null
+                    paymentType: null
+                    paymentTimestamp: null
+                    rejectionReason: null
+                    rejectionTimestamp: null
+                    cancelationDevolution: null
+                    cancelationTimestamp: null
+                    referenceEntity: null
+                    referenceNumber: null
+                    status: FU
+                    errorCode: "05.01"
+                    errorMessage: Falha ao atualizar sessão
+                    cancelationStatus: null
+                sessionUsed:
+                  summary: Session already used
+                  value:
+                    paymentStatus: null
+                    amount: null
+                    paymentType: null
+                    paymentTimestamp: null
+                    rejectionReason: null
+                    rejectionTimestamp: null
+                    cancelationDevolution: null
+                    cancelationTimestamp: null
+                    referenceEntity: null
+                    referenceNumber: null
+                    status: FU
+                    errorCode: "06.02"
+                    errorMessage: Sessão já concluída
+                    cancelationStatus: null
+                wrongSessionType:
+                  summary: Session of another type
+                  value:
+                    paymentStatus: null
+                    amount: null
+                    paymentType: null
+                    paymentTimestamp: null
+                    rejectionReason: null
+                    rejectionTimestamp: null
+                    cancelationDevolution: null
+                    cancelationTimestamp: null
+                    referenceEntity: null
+                    referenceNumber: null
+                    status: FU
+                    errorCode: "06.04"
+                    errorMessage: Tipo da sessão não corresponde a este serviço
+                    cancelationStatus: null
+                paymentNotFound:
+                  summary: Unknown payment
+                  value:
+                    paymentStatus: null
+                    amount: null
+                    paymentType: null
+                    paymentTimestamp: null
+                    rejectionReason: null
+                    rejectionTimestamp: null
+                    cancelationDevolution: null
+                    cancelationTimestamp: null
+                    referenceEntity: null
+                    referenceNumber: null
+                    status: FU
+                    errorCode: "09.00"
+                    errorMessage: Pagamento inexistente
+                    cancelationStatus: null
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /cancelTransaction:
+    post:
+      tags: [Payments]
+      operationId: cancelTransaction
+      summary: Cancel a payment (WSI015)
+      description: |
+        Cancels a USSD IZI, SmartIZI, M-Pesa or e-Mola payment, whether or not the customer
+        has already approved it. If it was paid, the amount is refunded. Needs a `C` session.
+
+        `operationNumber` and `amount` must match the original payment.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CancelTransactionRequest"
+            examples:
+              mpesa:
+                summary: M-Pesa
+                value:
+                  transactionID_NEP: example0000000000000000000000002
+                  sessionId: example0000000000000000000000008
+                  contract_code: "00000000"
+                  amount: 20
+                  operationNumber: "239222313"
+                  todayDate: 2026-12-26
+              emola:
+                summary: e-Mola
+                value:
+                  transactionID_NEP: example0000000000000000000000004
+                  sessionId: example0000000000000000000000008
+                  contract_code: "00000000"
+                  amount: 150
+                  operationNumber: "239222314"
+                  todayDate: 2026-12-26
+              izi:
+                summary: USSD IZI
+                value:
+                  transactionID_NEP: example0000000000000000000000005
+                  sessionId: example0000000000000000000000008
+                  contract_code: "00000000"
+                  amount: 123.01
+                  operationNumber: "239222311"
+                  todayDate: 2026-12-26
+              smartIzi:
+                summary: QRCode SmartIZI
+                value:
+                  transactionID_NEP: example0000000000000000000000006
+                  sessionId: example0000000000000000000000008
+                  contract_code: "00000000"
+                  amount: 123.01
+                  operationNumber: "239222312"
+                  todayDate: 2026-12-26
+      responses:
+        "200":
+          description: Cancellation result, or a business error (see `status`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CancelTransactionResponse"
+              examples:
+                refunded:
+                  summary: Cancelled and refunded (USSD IZI, SmartIZI)
+                  value:
+                    cancelation_devolution: S
+                    status: OK
+                    errorCode: ""
+                    errorMessage: ""
+                pending:
+                  summary: "M-Pesa: refund pending"
+                  value:
+                    cancelation_devolution: P
+                    status: OK
+                    errorCode: ""
+                    errorMessage: ""
+                notRefunded:
+                  summary: Cancelled without a refund (illustrative)
+                  value:
+                    cancelation_devolution: N
+                    status: OK
+                    errorCode: ""
+                    errorMessage: ""
+                amountMismatch:
+                  summary: Amount differs from the payment
+                  value:
+                    cancelation_devolution: null
+                    status: FU
+                    errorCode: "09.03"
+                    errorMessage: Campo amount não corresponde ao registado no pagamento
+                alreadyCancelled:
+                  summary: Already cancelled
+                  value:
+                    cancelation_devolution: null
+                    status: FU
+                    errorCode: "09.10"
+                    errorMessage: Pagamento já se encontra cancelado
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /registerReference:
+    post:
+      tags: [References]
+      operationId: registerReference
+      summary: Create a service payment reference (WSI020)
+      description: |
+        Returns an entity and reference number for the customer to pay in any channel that
+        accepts service payments. Needs an `R` session.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterReferenceRequest"
+            examples:
+              withCallback:
+                summary: With notifications
+                value:
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000009
+                  operationNumber: "239222315"
+                  amount: 123.01
+                  dueDate: 2027-01-02
+                  description: registo novo pagamento de serviços
+                  callbackUrl: https://www.exemplo.com/bim
+                  todayDate: 2026-12-26
+                  referenceEntity: "00000"
+              withoutCallback:
+                summary: Without notifications
+                value:
+                  contract_code: "00000000"
+                  sessionId: example0000000000000000000000009
+                  operationNumber: "239222315"
+                  amount: 123.01
+                  dueDate: 2027-01-02
+                  description: registo novo pagamento de serviços
+                  todayDate: 2026-12-26
+                  referenceEntity: "00000"
+      responses:
+        "200":
+          description: Reference created, or a business error (see `status`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegisterReferenceResponse"
+              examples:
+                success:
+                  summary: Reference created
+                  value:
+                    transactionID_NEP: example0000000000000000000000007
+                    referenceEntity: "00000"
+                    referenceNumber: "123456789"
+                    amount: "123.01"
+                    status: OK
+                    errorCode: ""
+                    errorMessage: ""
+                invalidEntity:
+                  summary: Invalid referenceEntity
+                  value:
+                    transactionID_NEP: null
+                    referenceEntity: null
+                    referenceNumber: null
+                    amount: null
+                    status: FU
+                    errorCode: "01.28"
+                    errorMessage: "Campo referenceEntity não tem formato esperado: String de 5 posições"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+      callbacks:
+        doNotification:
+          $ref: "#/components/callbacks/DoNotification"
+
+components:
+  securitySchemes:
+    subscriptionKey:
+      type: apiKey
+      in: header
+      name: Ocp-Apim-Subscription-Key
+      description: Key issued by Millennium bim. Sandbox and production keys are different.
+
+  responses:
+    DoPayment:
+      description: Payment request accepted, or a business error (see `status`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/DoPaymentResponse"
+          examples:
+            accepted:
+              summary: "USSD IZI, M-Pesa or e-Mola: sent to the customer, not yet paid"
+              value:
+                transactionID_NEP: example0000000000000000000000002
+                status: OK
+                errorCode: ""
+                errorMessage: ""
+                qr_code: ""
+            acceptedSmartIzi:
+              summary: "QRCode SmartIZI: build the QR code from qr_code"
+              value:
+                transactionID_NEP: example0000000000000000000000006
+                status: OK
+                errorCode: ""
+                errorMessage: ""
+                qr_code: EXAMPLEQR1
+            invalidAmount:
+              summary: Invalid amount
+              value:
+                transactionID_NEP: null
+                status: FU
+                errorCode: "01.17"
+                errorMessage: "Campo amount não tem formato esperado: Decimal positivo com 12 dígitos inteiros e 2 dígitos decimais"
+                qr_code: null
+            missingPhone:
+              summary: Phone number missing
+              value:
+                transactionID_NEP: null
+                status: FU
+                errorCode: "01.20"
+                errorMessage: Campo obrigatório phoneNumber em falta
+                qr_code: null
+            samePhoneWithin60s:
+              summary: Same phone number within 60 seconds
+              value:
+                transactionID_NEP: null
+                status: FU
+                errorCode: "01.32"
+                errorMessage: Não é possível efetuar um pagamento para o mesmo número de telemóvel num período de 60 segundos
+                qr_code: null
+            phoneNotAllowed:
+              summary: Phone number must be blank for this paymentType
+              value:
+                transactionID_NEP: null
+                status: FU
+                errorCode: "01.33"
+                errorMessage: Campo phoneNumber deve ir a branco para este paymentType
+                qr_code: EXAMPLEQR1
+            typeNotAllowed:
+              summary: Payment type not in the contract (from the manual)
+              value:
+                transactionID_NEP: null
+                status: FU
+                errorCode: "02.04"
+                errorMessage: Os termos de contrato não permitem o tipo de pagamento indicado
+                qr_code: null
+            belowMinimum:
+              summary: Amount below the contract minimum (from the manual)
+              value:
+                transactionID_NEP: null
+                status: FU
+                errorCode: "04.01"
+                errorMessage: Montante inferior ao mínimo permitido nos termos do contrato do pedido solicitado
+                qr_code: null
+            aboveMaximum:
+              summary: Amount above the contract maximum (from the manual)
+              value:
+                transactionID_NEP: null
+                status: FU
+                errorCode: "04.02"
+                errorMessage: Montante superior ao máximo permitido nos termos do contrato do pedido solicitado
+                qr_code: null
+            sessionExpired:
+              summary: Session expired (from the manual)
+              value:
+                transactionID_NEP: null
+                status: FU
+                errorCode: "06.03"
+                errorMessage: Sessão expirada
+                qr_code: null
+            mpesaUnavailable:
+              summary: M-Pesa unavailable (from the manual)
+              value:
+                transactionID_NEP: null
+                status: FU
+                errorCode: "99.03"
+                errorMessage: Falha no acesso ao serviço de pagamento MPESA
+                qr_code: null
+            simulatedFailure:
+              summary: Simulated failure (sandbox, amount 250)
+              value:
+                transactionID_NEP: null
+                status: NOK
+                errorCode: E213
+                errorMessage: Ocorreu um erro no processamento do pagamento
+                qr_code: ""
+    UnexpectedError:
+      description: |
+        Gateway or server failure. The manual does not describe these, and the body may not
+        be JSON. After a timeout or 5xx on `doPayment`, the customer may still have been
+        prompted, so treat the payment as pending.
+
+  callbacks:
+    DoNotification:
+      "{$request.body#/callbackUrl}":
+        post:
+          operationId: doNotification
+          summary: Payment made (WSO001)
+          description: |
+            Sent by the bank to `callbackUrl` once the payment is made. The manual describes
+            no signature, so confirm with `getPaymentStatus` before delivering anything.
+          security: []
+          parameters:
+            - $ref: "#/components/parameters/CallbackContractCode"
+          requestBody:
+            required: true
+            content:
+              application/json:
+                schema:
+                  $ref: "#/components/schemas/PaymentNotification"
+                examples:
+                  emola:
+                    summary: e-Mola (from the manual)
+                    value:
+                      transactionID_NEP: example0000000000000000000000004
+                      operationNumber: "100"
+                      amount: 150
+                      paymentTimestamp: 2022-02-23 16:21:05
+                      paymentType: E
+                      referenceNumber: ""
+                      referenceEntity: " "
+                  izi:
+                    summary: USSD IZI with commission (from the manual, sandbox)
+                    value:
+                      transactionID_NEP: example0000000000000000000000010
+                      operationNumber: ORDER-0001
+                      amount: 170
+                      comissionAmount: 3.5
+                      paymentTimestamp: 2022-04-22 02:00:38
+                      paymentType: I
+                      referenceNumber: ""
+                      referenceEntity: " "
+                  mpesa:
+                    summary: M-Pesa (illustrative)
+                    value:
+                      transactionID_NEP: example0000000000000000000000002
+                      operationNumber: "239222313"
+                      amount: 20
+                      paymentTimestamp: 2026-12-26 16:25:57
+                      paymentType: M
+                      referenceNumber: ""
+                      referenceEntity: " "
+                  smartIzi:
+                    summary: QRCode SmartIZI (illustrative)
+                    value:
+                      transactionID_NEP: example0000000000000000000000006
+                      operationNumber: "239222312"
+                      amount: 123.01
+                      paymentTimestamp: 2026-12-26 16:25:57
+                      paymentType: S
+                      referenceNumber: ""
+                      referenceEntity: " "
+                  reference:
+                    summary: Service payment (illustrative)
+                    value:
+                      transactionID_NEP: example0000000000000000000000007
+                      operationNumber: "239222315"
+                      amount: 123.01
+                      paymentTimestamp: 2026-12-26 16:25:57
+                      paymentType: R
+                      referenceNumber: "123456789"
+                      referenceEntity: "00000"
+          responses:
+            "200":
+              description: Notification received. No body is needed.
+    RejectNotification:
+      "{$request.body#/callbackUrl}":
+        post:
+          operationId: rejectNotification
+          summary: Payment rejected (WSO005)
+          description: |
+            The manual documents this for the sandbox only. In production, use
+            `getPaymentStatus` to find rejected or expired payments.
+          security: []
+          parameters:
+            - $ref: "#/components/parameters/CallbackContractCode"
+          requestBody:
+            required: true
+            content:
+              application/json:
+                schema:
+                  $ref: "#/components/schemas/RejectNotification"
+                examples:
+                  rejected:
+                    summary: Rejected (from the manual)
+                    value:
+                      transactionID_NEP: example0000000000000000000000011
+                      operationNumber: "239222312"
+                      rejection_reason: "02"
+                      paymentType: I
+                      phoneNumber: "820000000"
+                      amount: 300
+                      rejectTimestamp: 2022-04-20 15:54:29
+                  expired:
+                    summary: Expired (illustrative)
+                    value:
+                      transactionID_NEP: example0000000000000000000000011
+                      operationNumber: "239222312"
+                      rejection_reason: "01"
+                      paymentType: I
+                      phoneNumber: "820000000"
+                      amount: 300
+                      rejectTimestamp: 2022-04-20 15:54:29
+                  systemError:
+                    summary: System error (illustrative)
+                    value:
+                      transactionID_NEP: example0000000000000000000000011
+                      operationNumber: "239222312"
+                      rejection_reason: "03"
+                      paymentType: I
+                      phoneNumber: "820000000"
+                      amount: 300
+                      rejectTimestamp: 2022-04-20 15:54:29
+          responses:
+            "200":
+              description: Notification received. No body is needed.
+
+  parameters:
+    CallbackContractCode:
+      name: Contract_code
+      in: header
+      description: The merchant's contract code.
+      schema:
+        type: string
+
+  schemas:
+    ContractCode:
+      type: string
+      description: The merchant's Open Payment Platform contract code (same as the PayIZI code).
+    SessionId:
+      type: string
+      description: Single-use session id from `getSession`, of the type this call needs.
+      minLength: 32
+      maxLength: 32
+    TransactionId:
+      type: string
+      description: The bank's unique id for the transaction.
+      minLength: 32
+      maxLength: 32
+    OperationNumber:
+      type: string
+      description: The merchant's own reference. Send the same value in later calls about this payment.
+    Amount:
+      type: number
+      description: Amount in meticais (MZN).
+      exclusiveMinimum: 0
+    TodayDate:
+      type: string
+      format: date
+      description: Today's date (`yyyy-MM-dd`). It must match the bank's date, so use the Africa/Maputo time zone.
+    PhoneNumber:
+      type: string
+      description: The customer's 9-digit local number, without `258`.
+      pattern: ^(\d{9})?$
+    CallbackUrl:
+      type: string
+      description: Where the bank sends the payment notification.
+    PaymentType:
+      type: string
+      description: "`I` = USSD IZI, `S` = QRCode SmartIZI, `M` = M-Pesa, `E` = e-Mola."
+      enum: [I, S, M, E]
+    ReportedPaymentType:
+      type: string
+      description: |
+        `I` = USSD IZI, `S` = QRCode SmartIZI, `M` = M-Pesa, `E` = e-Mola,
+        `R` = service payment. The manual lists `R` for notifications only.
+      enum: [I, S, M, E, R]
+    RejectionReason:
+      type: string
+      description: "`01` = expired, `02` = rejected, `03` = system error."
+      enum: ["01", "02", "03"]
+    Devolution:
+      type: string
+      description: "`S` = refunded, `N` = not refunded, `P` = pending (M-Pesa cancellations are asynchronous)."
+      enum: [S, N, P]
+
+    Result:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          description: "`OK` on success. Errors return `FU` or `NOK`."
+          examples: [OK, FU, NOK]
+        errorCode:
+          type: [string, "null"]
+          description: Error code, normally `XX.YY`. The sandbox's simulated failure returns `E213`. Empty on success.
+          examples: ["06.02"]
+        errorMessage:
+          type: [string, "null"]
+          description: Error text in Portuguese. Empty on success.
+
+    GetSessionRequest:
+      type: object
+      required: [contract_code, sessionType, todayDate]
+      properties:
+        contract_code:
+          $ref: "#/components/schemas/ContractCode"
+        sessionType:
+          type: string
+          description: "`P` = payment, `S` = status, `C` = cancel, `R` = reference."
+          enum: [P, S, C, R]
+        todayDate:
+          $ref: "#/components/schemas/TodayDate"
+    GetSessionResponse:
+      allOf:
+        - $ref: "#/components/schemas/Result"
+        - type: object
+          properties:
+            sessionId:
+              type: [string, "null"]
+              description: Session id. Null on error.
+
+    DoPaymentRequest:
+      type: object
+      required: [contract_code, sessionId, paymentType, amount, todayDate]
+      properties:
+        contract_code:
+          $ref: "#/components/schemas/ContractCode"
+        sessionId:
+          $ref: "#/components/schemas/SessionId"
+        operationNumber:
+          type: string
+          description: |
+            The merchant's own reference. The manual makes it optional for app integrations
+            only. Always send it, because the status and cancel calls need it.
+        paymentType:
+          $ref: "#/components/schemas/PaymentType"
+        amount:
+          $ref: "#/components/schemas/Amount"
+        phoneNumber:
+          $ref: "#/components/schemas/PhoneNumber"
+          description: The customer's 9-digit local number, without `258`. Required unless `paymentType` is `S`, where it must be an empty string.
+        description:
+          type: string
+          description: Payment description.
+        callbackUrl:
+          $ref: "#/components/schemas/CallbackUrl"
+          description: Where the bank sends the payment notification. Leave out to receive none.
+        todayDate:
+          $ref: "#/components/schemas/TodayDate"
+    DoPaymentSandboxRequest:
+      allOf:
+        - $ref: "#/components/schemas/DoPaymentRequest"
+        - type: object
+          required: [callbackUrl]
+    DoPaymentResponse:
+      allOf:
+        - $ref: "#/components/schemas/Result"
+        - type: object
+          properties:
+            transactionID_NEP:
+              type: [string, "null"]
+              description: The bank's unique id for the transaction. Store it for the status and cancel calls.
+            qr_code:
+              type: [string, "null"]
+              description: Content for the QR code. Only filled for SmartIZI.
+
+    GetPaymentStatusRequest:
+      type: object
+      required:
+        [
+          transactionID_NEP,
+          contract_code,
+          sessionId,
+          operationNumber,
+          todayDate,
+        ]
+      properties:
+        transactionID_NEP:
+          $ref: "#/components/schemas/TransactionId"
+        contract_code:
+          $ref: "#/components/schemas/ContractCode"
+        sessionId:
+          $ref: "#/components/schemas/SessionId"
+        operationNumber:
+          $ref: "#/components/schemas/OperationNumber"
+        todayDate:
+          $ref: "#/components/schemas/TodayDate"
+    GetPaymentStatusResponse:
+      description: |
+        The manual names two of these fields `rejection_reason` and `cancelation_devolution`.
+        The API returns `rejectionReason` and `cancelationDevolution` (**observed**).
+      allOf:
+        - $ref: "#/components/schemas/Result"
+        - type: object
+          properties:
+            paymentStatus:
+              type: [string, "null"]
+              description: "`N` = awaiting payment, `P` = paid, `R` = rejected, `C` = cancelled."
+              enum: [N, P, R, C, null]
+            amount:
+              type: [string, number, "null"]
+              description: Amount in meticais. A number in the manual, but the API returns a string such as `"1.00"`.
+            paymentType:
+              description: Null on error.
+              anyOf:
+                - $ref: "#/components/schemas/ReportedPaymentType"
+                - type: "null"
+            paymentTimestamp:
+              type: [string, "null"]
+              description: When it was paid, without a time zone. Seen as `2026-09-09T12:08:53`; the manual uses a space instead of `T`.
+            rejectionReason:
+              description: Why it was rejected.
+              anyOf:
+                - $ref: "#/components/schemas/RejectionReason"
+                - type: "null"
+            rejectionTimestamp:
+              type: [string, "null"]
+            cancelationDevolution:
+              description: Whether a cancelled payment was refunded.
+              anyOf:
+                - $ref: "#/components/schemas/Devolution"
+                - type: "null"
+            cancelationTimestamp:
+              type: [string, "null"]
+            cancelationStatus:
+              type: [string, "null"]
+              description: Not in the manual. Seen as `10` on a refunded payment and `50` on a pending M-Pesa cancellation.
+            referenceEntity:
+              type: [string, "null"]
+              description: Entity, for service payments.
+            referenceNumber:
+              type: [string, "null"]
+              description: Reference number, for service payments.
+
+    CancelTransactionRequest:
+      type: object
+      required:
+        [
+          transactionID_NEP,
+          sessionId,
+          contract_code,
+          amount,
+          operationNumber,
+          todayDate,
+        ]
+      properties:
+        transactionID_NEP:
+          $ref: "#/components/schemas/TransactionId"
+        sessionId:
+          $ref: "#/components/schemas/SessionId"
+        contract_code:
+          $ref: "#/components/schemas/ContractCode"
+        amount:
+          $ref: "#/components/schemas/Amount"
+        operationNumber:
+          $ref: "#/components/schemas/OperationNumber"
+        todayDate:
+          $ref: "#/components/schemas/TodayDate"
+    CancelTransactionResponse:
+      allOf:
+        - $ref: "#/components/schemas/Result"
+        - type: object
+          properties:
+            cancelation_devolution:
+              description: Whether the payment was refunded.
+              anyOf:
+                - $ref: "#/components/schemas/Devolution"
+                - type: "null"
+
+    RegisterReferenceRequest:
+      type: object
+      required:
+        [
+          contract_code,
+          sessionId,
+          operationNumber,
+          amount,
+          dueDate,
+          todayDate,
+          referenceEntity,
+        ]
+      properties:
+        contract_code:
+          $ref: "#/components/schemas/ContractCode"
+        sessionId:
+          $ref: "#/components/schemas/SessionId"
+        operationNumber:
+          $ref: "#/components/schemas/OperationNumber"
+        amount:
+          $ref: "#/components/schemas/Amount"
+        dueDate:
+          type: string
+          format: date
+          description: Last day the reference can be paid.
+        description:
+          type: string
+          description: Payment description.
+        callbackUrl:
+          $ref: "#/components/schemas/CallbackUrl"
+          description: Where the bank sends the payment notification. Leave out to receive none.
+        todayDate:
+          $ref: "#/components/schemas/TodayDate"
+        referenceEntity:
+          type: string
+          description: Payment entity.
+          minLength: 5
+          maxLength: 5
+    RegisterReferenceResponse:
+      allOf:
+        - $ref: "#/components/schemas/Result"
+        - type: object
+          properties:
+            transactionID_NEP:
+              type: [string, "null"]
+              description: The bank's unique id for the transaction.
+            referenceEntity:
+              type: [string, "null"]
+              description: Entity to show the customer.
+            referenceNumber:
+              type: [string, "null"]
+              description: Reference number to show the customer.
+            amount:
+              type: [string, number, "null"]
+              description: Amount in meticais.
+
+    PaymentNotification:
+      type: object
+      required: [transactionID_NEP, operationNumber, amount, paymentType]
+      properties:
+        transactionID_NEP:
+          $ref: "#/components/schemas/TransactionId"
+        operationNumber:
+          $ref: "#/components/schemas/OperationNumber"
+        amount:
+          $ref: "#/components/schemas/Amount"
+        comissionAmount:
+          type: number
+          description: Commission charged. Spelled this way by the bank, and only shown in the sandbox example.
+        paymentTimestamp:
+          type: string
+          description: When it was paid (`yyyy-MM-dd HH:mm:ss`).
+        paymentType:
+          $ref: "#/components/schemas/ReportedPaymentType"
+        referenceNumber:
+          type: string
+          description: Only for service payments. Otherwise blank.
+        referenceEntity:
+          type: string
+          description: Only for service payments. Otherwise blank.
+    RejectNotification:
+      type: object
+      required: [transactionID_NEP, operationNumber, rejection_reason]
+      properties:
+        transactionID_NEP:
+          $ref: "#/components/schemas/TransactionId"
+        operationNumber:
+          $ref: "#/components/schemas/OperationNumber"
+        rejection_reason:
+          $ref: "#/components/schemas/RejectionReason"
+        paymentType:
+          $ref: "#/components/schemas/PaymentType"
+        phoneNumber:
+          type: string
+          description: The customer's phone number.
+        amount:
+          $ref: "#/components/schemas/Amount"
+        rejectTimestamp:
+          type: string
+          description: When it was rejected (`yyyy-MM-dd HH:mm:ss`).
