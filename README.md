@@ -1,5 +1,7 @@
 # OpenIzi API
 
+[![Validate](https://github.com/IvanBila/openizi/actions/workflows/validate.yml/badge.svg)](https://github.com/IvanBila/openizi/actions/workflows/validate.yml)
+
 OpenAPI 3.1 specification for the Millennium bim Open Payments Platform (OpenIzi), Mozambique.
 It covers USSD IZI, QRCode SmartIZI, M-Pesa, e-Mola and service payment references.
 
@@ -78,3 +80,11 @@ npx @redocly/cli build-docs openapi.yaml     # generate HTML documentation
 
 This repository contains no credentials. All identifiers in the examples are placeholders.
 Keep keys and contract codes in environment variables or a secret manager, and never commit them.
+
+## Contributing
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`SECURITY.md`](SECURITY.md).
+
+## Licence
+
+[MIT](LICENSE), except for the integration manual in `docs/`, which belongs to its respective owner and is not covered by this licence.

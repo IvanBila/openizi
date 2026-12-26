@@ -1,0 +1,9 @@
+extends:
+  - recommended
+rules:
+  # The MIT licence covers this repository, not the bank's API.
+  info-license: off
+  # The API reports business errors with HTTP 200; the manual documents no 4XX.
+  operation-4xx-response: off
+  # Examples must match their schemas.
+  no-invalid-media-type-examples: error
